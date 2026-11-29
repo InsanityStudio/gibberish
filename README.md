@@ -1,0 +1,11 @@
+# Gibberish
+
+Type English. Gibberish sends it through Google Translate into every supported language (except English) and back, then lists the distinct English results and which languages produced each.
+
+It is one static file, `index.html`. Open it in a browser or host it anywhere (GitHub Pages works).
+
+## Notes
+
+- Uses Google's free, unofficial `translate.googleapis.com/translate_a/single?client=gtx` endpoint straight from the browser. No API key, no server. It can change or break without notice.
+- One run is about 440 requests (2 per language). Requests run 4 at a time and retry with backoff on rate limits. Google may still throttle you after many runs; wait a bit if lots of languages fail.
+- Outputs are deduplicated ignoring case and extra whitespace.
