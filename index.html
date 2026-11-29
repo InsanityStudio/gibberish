@@ -57,26 +57,51 @@ const NAMES = { iw:"Hebrew", jw:"Javanese", gom:"Konkani", "mni-Mtei":"Meitei", 
 const dn = (() => { try { return new Intl.DisplayNames(["en"], { type: "language" }); } catch { return null; } })();
 const nameOf = c => NAMES[c] || (dn && (() => { try { return dn.of(c); } catch { return null; } })()) || c;
 
-const CONCURRENCY = 4;
 const $ = id => document.getElementById(id);
 let runId = 0;
 
+// Google rate-limits this free endpoint per IP. A 429 arrives without CORS headers, so the
+// browser reports it as a network error. Requests therefore go out one at a time with a gap,
+// and any failure pauses the whole queue with growing backoff instead of retrying hard.
+const GAP_MS = 350;            // minimum time between requests
+const MAX_WAIT_MS = 120000;    // backoff ceiling
+const MAX_TRIES = 10;          // per request, before giving up on that language
+let nextSlot = 0;              // earliest time the next request may start
+let backoff = 0;               // current pause after a failure, 0 when healthy
+let onWait = () => {};         // status hook: called with seconds left while paused
+const cache = new Map();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function waitForSlot(id) {
+  while (Date.now() < nextSlot) {
+    if (id !== runId) throw new Error("cancelled");
+    const left = nextSlot - Date.now();
+    if (backoff) onWait(Math.ceil(left / 1000));
+    await sleep(Math.min(left, 1000));
+  }
+  nextSlot = Date.now() + GAP_MS;
+}
+
 async function translate(text, sl, tl, id) {
+  const key = sl + "|" + tl + "|" + text;
+  if (cache.has(key)) return cache.get(key);
   const url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
     "&sl=" + encodeURIComponent(sl) + "&tl=" + encodeURIComponent(tl) + "&q=" + encodeURIComponent(text);
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
+    await waitForSlot(id);
+    let res = null;
+    try { res = await fetch(url); } catch { /* 429 without CORS, or offline */ }
     if (id !== runId) throw new Error("cancelled");
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
-        return (data[0] || []).map(s => s[0] || "").join("");
-      }
-      if (res.status !== 429 && res.status < 500) throw new Error("HTTP " + res.status);
-    } catch (e) {
-      if (String(e.message).startsWith("HTTP")) throw e;
+    if (res && res.ok) {
+      const data = await res.json();
+      const out = (data[0] || []).map(s => s[0] || "").join("");
+      backoff = 0;
+      cache.set(key, out);
+      return out;
     }
-    await new Promise(r => setTimeout(r, 1000 * 2 ** attempt));
+    if (res && res.status !== 429 && res.status < 500) throw new Error("HTTP " + res.status);
+    backoff = Math.min(backoff ? backoff * 2 : 5000, MAX_WAIT_MS);
+    nextSlot = Math.max(nextSlot, Date.now() + backoff);
   }
   throw new Error("failed");
 }
@@ -110,6 +135,8 @@ async function run() {
   const input = norm(text);
   const seen = new Map(); // normalized output -> entry
   let done = 0, failed = 0, arrived = 0;
+  onWait = secs => { if (id === runId) $("status").textContent =
+    `${done} / ${LANG_LIST.length} languages · Google is rate limiting, retrying in ${secs}s`; };
   const status = () => { $("status").textContent =
     `${done} / ${LANG_LIST.length} languages · ${seen.size} different` + (failed ? ` · ${failed} failed` : ""); };
   status();
@@ -151,7 +178,7 @@ async function run() {
       status();
     }
   }
-  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  await worker();
   if (id === runId) $("go").disabled = false;
 }
 
