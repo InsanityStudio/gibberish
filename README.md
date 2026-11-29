@@ -1,3 +1,5 @@
+I would stick to Absolute Gibberish generator, this gets ratelimited fast
+
 # Gibberish
 
 Type English. Gibberish sends it through Google Translate into every supported language (except English) and back, then lists the distinct English results and which languages produced each.
