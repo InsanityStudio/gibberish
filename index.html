@@ -23,6 +23,10 @@
            color:var(--bg); cursor:pointer; }
   button:disabled { opacity:.4; cursor:default; }
   #status { color:var(--muted); font-size:14px; min-height:21px; margin:8px 0 24px; text-align:center; }
+  #sort { display:none; justify-content:flex-end; gap:12px; font-size:13px; margin-bottom:8px; }
+  main.has-results #sort { display:flex; }
+  #sort button { padding:0; background:none; border:0; border-radius:0; color:var(--muted); }
+  #sort button.on { color:var(--fg); }
   ol { list-style:none; padding:0; margin:0; }
   li { padding:12px 0; border-top:1px solid var(--line); cursor:pointer; }
   li .langs { color:var(--muted); font-size:13px; margin-left:8px; white-space:nowrap; }
@@ -38,6 +42,7 @@
     <button id="go">Translate</button>
   </div>
   <div id="status"></div>
+  <div id="sort"><button data-sort="newest" class="on">Newest</button><button data-sort="different">Most different</button></div>
   <ol id="out"></ol>
 </main>
 <script>
@@ -104,17 +109,12 @@ async function run() {
   $("main").classList.add("has-results");
   const input = norm(text);
   const seen = new Map(); // normalized output -> entry
-  let done = 0, failed = 0;
+  let done = 0, failed = 0, arrived = 0;
   const status = () => { $("status").textContent =
     `${done} / ${LANG_LIST.length} languages · ${seen.size} different` + (failed ? ` · ${failed} failed` : ""); };
   status();
   $("go").disabled = true;
 
-  function insert(e) {
-    // Keep the list sorted, most different first.
-    const next = [...out.children].find(li => li._score < e.score);
-    out.insertBefore(e.li, next || null);
-  }
 
   const queue = [...LANG_LIST];
   async function worker() {
@@ -138,10 +138,10 @@ async function run() {
           li.append(back.trim(), tag, small);
           li.onclick = () => { if (seen.get(key).langs.length > 1) li.classList.toggle("open"); };
           const e = { li, small, tag, langs: [nameOf(lang)], score: difference(input, key) };
-          li._score = e.score;
+          li._score = e.score; li._order = ++arrived;
           small.textContent = e.langs[0]; tag.textContent = preview(e.langs);
           seen.set(key, e);
-          insert(e);
+          insert(li);
         }
       } catch (e) {
         if (id !== runId) return;
@@ -154,6 +154,21 @@ async function run() {
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   if (id === runId) $("go").disabled = false;
 }
+
+// Sorting: newest arrivals on top by default, or most different on top.
+let sortBy = "newest";
+const ahead = (a, b) => sortBy === "newest" ? a._order > b._order : (a._score > b._score || (a._score === b._score && a._order > b._order));
+function insert(li) {
+  const out = $("out");
+  out.insertBefore(li, [...out.children].find(x => ahead(li, x)) || null);
+}
+$("sort").onclick = e => {
+  const b = e.target.closest("button"); if (!b) return;
+  sortBy = b.dataset.sort;
+  for (const x of $("sort").children) x.classList.toggle("on", x === b);
+  const out = $("out");
+  [...out.children].sort((a, b) => ahead(a, b) ? -1 : 1).forEach(li => out.appendChild(li));
+};
 
 $("go").onclick = run;
 const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };
