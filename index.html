@@ -60,50 +60,95 @@ const nameOf = c => NAMES[c] || (dn && (() => { try { return dn.of(c); } catch {
 const $ = id => document.getElementById(id);
 let runId = 0;
 
-// Google rate-limits this free endpoint per IP. A 429 arrives without CORS headers, so the
-// browser reports it as a network error. Requests therefore go out one at a time with a gap,
-// and any failure pauses the whole queue with growing backoff instead of retrying hard.
-const GAP_MS = 350;            // minimum time between requests
-const MAX_WAIT_MS = 120000;    // backoff ceiling
-const MAX_TRIES = 10;          // per request, before giving up on that language
-let nextSlot = 0;              // earliest time the next request may start
-let backoff = 0;               // current pause after a failure, 0 when healthy
-let onWait = () => {};         // status hook: called with seconds left while paused
-const cache = new Map();
+// Two sources, each paced on its own so a pause on one doesn't stall the other:
+// - Scratch's translate service (what Scratch's Translate blocks use). Auto-detects the
+//   source language and covers fewer languages, but is far less eager to rate limit.
+// - Google's free gtx endpoint for every other language. Google rate-limits per IP, and its
+//   429 arrives without CORS headers, so the browser reports it as a network error.
+// Any failure pauses that source's queue with growing backoff instead of retrying hard.
+const MAX_TRIES = 10;          // per request, before giving up (or falling back to Google)
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const cache = new Map();
+let onWait = () => {};         // status hook: (source name, seconds left) while paused
 
-async function waitForSlot(id) {
-  while (Date.now() < nextSlot) {
+function source(name, gap, firstWait, maxWait, url, parse) {
+  return { name, gap, firstWait, maxWait, url, parse, nextSlot: 0, backoff: 0 };
+}
+const GOOGLE = source("Google", 350, 5000, 120000,
+  (text, sl, tl) => "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
+    "&sl=" + encodeURIComponent(sl) + "&tl=" + encodeURIComponent(tl) + "&q=" + encodeURIComponent(text),
+  data => (data[0] || []).map(s => s[0] || "").join(""));
+const SCRATCH = source("Scratch", 250, 3000, 60000,
+  (text, sl, tl) => "https://translate-service.scratch.mit.edu/translate?language=" +
+    encodeURIComponent(tl) + "&text=" + encodeURIComponent(text),
+  data => data.result);
+
+async function waitForSlot(src, id) {
+  while (Date.now() < src.nextSlot) {
     if (id !== runId) throw new Error("cancelled");
-    const left = nextSlot - Date.now();
-    if (backoff) onWait(Math.ceil(left / 1000));
+    const left = src.nextSlot - Date.now();
+    if (src.backoff) onWait(src.name, Math.ceil(left / 1000));
     await sleep(Math.min(left, 1000));
   }
-  nextSlot = Date.now() + GAP_MS;
+  src.nextSlot = Date.now() + src.gap;
 }
 
-async function translate(text, sl, tl, id) {
-  const key = sl + "|" + tl + "|" + text;
+async function request(src, text, sl, tl, id, tries) {
+  const key = src.name + "|" + sl + "|" + tl + "|" + text;
   if (cache.has(key)) return cache.get(key);
-  const url = "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t" +
-    "&sl=" + encodeURIComponent(sl) + "&tl=" + encodeURIComponent(tl) + "&q=" + encodeURIComponent(text);
-  for (let attempt = 0; attempt < MAX_TRIES; attempt++) {
-    await waitForSlot(id);
+  const url = src.url(text, sl, tl);
+  for (let attempt = 0; attempt < tries; attempt++) {
+    await waitForSlot(src, id);
     let res = null;
     try { res = await fetch(url); } catch { /* 429 without CORS, or offline */ }
     if (id !== runId) throw new Error("cancelled");
     if (res && res.ok) {
-      const data = await res.json();
-      const out = (data[0] || []).map(s => s[0] || "").join("");
-      backoff = 0;
+      const out = src.parse(await res.json());
+      if (typeof out !== "string") throw new Error("bad response");
+      src.backoff = 0;
       cache.set(key, out);
       return out;
     }
     if (res && res.status !== 429 && res.status < 500) throw new Error("HTTP " + res.status);
-    backoff = Math.min(backoff ? backoff * 2 : 5000, MAX_WAIT_MS);
-    nextSlot = Math.max(nextSlot, Date.now() + backoff);
+    src.backoff = Math.min(src.backoff ? src.backoff * 2 : src.firstWait, src.maxWait);
+    src.nextSlot = Math.max(src.nextSlot, Date.now() + src.backoff);
   }
   throw new Error("failed");
+}
+
+// Which of our language codes Scratch's service handles, mapped to Scratch's own code.
+// Loaded once from its /supported list; if that fails, everything goes through Google.
+const ALIASES = { iw: "he", jw: "jv", no: "nb", "zh-CN": "zh-cn", "zh-TW": "zh-tw" };
+let scratchCodes = null;
+async function loadScratchCodes() {
+  if (scratchCodes) return scratchCodes;
+  scratchCodes = new Map();
+  try {
+    const res = await fetch("https://translate-service.scratch.mit.edu/supported?language=en");
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : (data.result || []);
+    const theirs = new Set(list.map(x => String(typeof x === "string" ? x : x.code).toLowerCase()));
+    for (const c of LANG_LIST) {
+      const alt = (ALIASES[c] || c).toLowerCase();
+      if (theirs.has(alt)) scratchCodes.set(c, alt);
+      else if (theirs.has(c.toLowerCase())) scratchCodes.set(c, c.toLowerCase());
+    }
+  } catch { /* unreachable or blocked: Google only */ }
+  return scratchCodes;
+}
+
+// English -> lang -> English. Scratch first where it has the language, Google otherwise
+// or if Scratch keeps failing.
+async function roundTrip(text, lang, id) {
+  const sc = scratchCodes.get(lang);
+  if (sc) {
+    try {
+      const there = await request(SCRATCH, text, "en", sc, id, 4);
+      return await request(SCRATCH, there, sc, "en", id, 4);
+    } catch (e) { if (id !== runId) throw e; }
+  }
+  const there = await request(GOOGLE, text, "en", lang, id, MAX_TRIES);
+  return await request(GOOGLE, there, lang, "en", id, MAX_TRIES);
 }
 
 // Ignore case, punctuation and spacing when comparing results.
@@ -135,21 +180,23 @@ async function run() {
   const input = norm(text);
   const seen = new Map(); // normalized output -> entry
   let done = 0, failed = 0, arrived = 0;
-  onWait = secs => { if (id === runId) $("status").textContent =
-    `${done} / ${LANG_LIST.length} languages · Google is rate limiting, retrying in ${secs}s`; };
+  onWait = (name, secs) => { if (id === runId) $("status").textContent =
+    `${done} / ${LANG_LIST.length} languages · ${name} is rate limiting, retrying in ${secs}s`; };
   const status = () => { $("status").textContent =
     `${done} / ${LANG_LIST.length} languages · ${seen.size} different` + (failed ? ` · ${failed} failed` : ""); };
   status();
   $("go").disabled = true;
 
 
-  const queue = [...LANG_LIST];
-  async function worker() {
+  // One worker per source, so each runs at its own polite pace.
+  const codes = await loadScratchCodes();
+  const viaScratch = LANG_LIST.filter(c => codes.has(c));
+  const viaGoogle = LANG_LIST.filter(c => !codes.has(c));
+  async function worker(queue) {
     while (queue.length && id === runId) {
       const lang = queue.shift();
       try {
-        const there = await translate(text, "en", lang, id);
-        const back = await translate(there, lang, "en", id);
+        const back = await roundTrip(text, lang, id);
         if (id !== runId) return;
         const key = norm(back);
         if (!key) failed++;
@@ -178,7 +225,7 @@ async function run() {
       status();
     }
   }
-  await worker();
+  await Promise.all([worker(viaScratch), worker(viaGoogle)]);
   if (id === runId) $("go").disabled = false;
 }
 
