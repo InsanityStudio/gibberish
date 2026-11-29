@@ -10,30 +10,34 @@
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
          font: 16px/1.5 Helvetica, "Helvetica Neue", Arial, sans-serif; }
-  main { max-width: 640px; margin: 0 auto; padding: 48px 16px; }
-  h1 { font-size: 24px; font-weight: bold; margin: 0 0 24px; }
-  textarea { width:100%; min-height:96px; padding:12px; font:inherit; color:inherit;
-             background:transparent; border:1px solid var(--line); border-radius:0; resize:vertical; }
-  textarea:focus { outline:none; border-color:var(--fg); }
-  .bar { display:flex; align-items:center; gap:16px; margin:12px 0 32px; }
-  button { font:inherit; padding:8px 20px; border:1px solid var(--fg); background:var(--fg);
+  main { max-width: 640px; margin: 0 auto; padding: 48px 16px;
+         min-height: 100vh; display:flex; flex-direction:column; justify-content:center; }
+  main.has-results { justify-content:flex-start; }
+  h1 { font-size: 24px; font-weight: bold; margin: 0 0 24px; text-align:center; }
+  .prompt { display:flex; align-items:flex-end; gap:8px; padding:8px 8px 8px 16px;
+            border:1px solid var(--line); border-radius:12px; }
+  .prompt:focus-within { border-color:var(--fg); }
+  textarea { flex:1; min-width:0; padding:6px 0; font:inherit; color:inherit; background:transparent;
+             border:0; outline:none; resize:none; overflow-y:auto; max-height:40vh; }
+  button { font:inherit; padding:6px 16px; border:0; border-radius:8px; background:var(--fg);
            color:var(--bg); cursor:pointer; }
   button:disabled { opacity:.4; cursor:default; }
-  #status { color:var(--muted); font-size:14px; }
+  #status { color:var(--muted); font-size:14px; min-height:21px; margin:8px 0 24px; text-align:center; }
   ol { list-style:none; padding:0; margin:0; }
   li { padding:12px 0; border-top:1px solid var(--line); cursor:pointer; }
+  li .langs { color:var(--muted); font-size:13px; margin-left:8px; white-space:nowrap; }
   li small { display:none; color:var(--muted); font-size:12px; margin-top:2px; }
   li.open small { display:block; }
 </style>
 </head>
 <body>
-<main>
+<main id="main">
   <h1>Gibberish</h1>
-  <textarea id="input" placeholder="Type something in English" autofocus></textarea>
-  <div class="bar">
+  <div class="prompt">
+    <textarea id="input" rows="1" placeholder="Type something in English" autofocus></textarea>
     <button id="go">Translate</button>
-    <span id="status"></span>
   </div>
+  <div id="status"></div>
   <ol id="out"></ol>
 </main>
 <script>
@@ -76,18 +80,20 @@ async function translate(text, sl, tl, id) {
 const norm = s => s.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
   .replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
 
-// Word-level edit distance, scaled to 0..1, so longer rewrites rank as more different.
+// Character edit distance: how many letters you would have to change to get back
+// to the input. Longer, more novel rewrites score higher.
 function difference(a, b) {
-  const x = a.split(" "), y = b.split(" ");
-  let prev = Array.from({ length: y.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= x.length; i++) {
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
     const cur = [i];
-    for (let j = 1; j <= y.length; j++)
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1));
+    for (let j = 1; j <= b.length; j++)
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
     prev = cur;
   }
-  return prev[y.length] / Math.max(x.length, y.length);
+  return prev[b.length];
 }
+
+const preview = langs => langs[0] + (langs.length > 1 ? ` +${langs.length - 1}` : "");
 
 async function run() {
   const text = $("input").value.trim();
@@ -95,6 +101,7 @@ async function run() {
   const id = ++runId;
   const out = $("out");
   out.innerHTML = "";
+  $("main").classList.add("has-results");
   const input = norm(text);
   const seen = new Map(); // normalized output -> entry
   let done = 0, failed = 0;
@@ -121,16 +128,18 @@ async function run() {
         if (!key) failed++;
         else if (key === input) { /* came back unchanged: skip */ }
         else if (seen.has(key)) {
-          const e = seen.get(key); e.langs.push(nameOf(lang)); e.small.textContent = e.langs.join(", ");
+          const e = seen.get(key); e.langs.push(nameOf(lang));
+          e.small.textContent = e.langs.join(", "); e.tag.textContent = preview(e.langs);
         } else {
           const li = document.createElement("li");
           const small = document.createElement("small");
-          li.textContent = back.trim();
-          li.appendChild(small);
-          li.onclick = () => li.classList.toggle("open");
-          const e = { li, small, langs: [nameOf(lang)], score: difference(input, key) };
+          const tag = document.createElement("span");
+          tag.className = "langs";
+          li.append(back.trim(), tag, small);
+          li.onclick = () => { if (seen.get(key).langs.length > 1) li.classList.toggle("open"); };
+          const e = { li, small, tag, langs: [nameOf(lang)], score: difference(input, key) };
           li._score = e.score;
-          small.textContent = e.langs[0];
+          small.textContent = e.langs[0]; tag.textContent = preview(e.langs);
           seen.set(key, e);
           insert(e);
         }
@@ -147,6 +156,8 @@ async function run() {
 }
 
 $("go").onclick = run;
+const grow = () => { const t = $("input"); t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };
+$("input").addEventListener("input", grow);
 $("input").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); run(); }
 });
